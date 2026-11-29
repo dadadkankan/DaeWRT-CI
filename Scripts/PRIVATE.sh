@@ -12,7 +12,8 @@ path=sys.argv[1]
 text=open(path,encoding='utf-8').read()
 remove={
     'autocore','automount','cpufreq','e2fsprogs','f2fs-tools','losetup',
-    'uboot-envtools','kmod-fs-ext4','kmod-fs-f2fs','kmod-usb-serial-qualcomm'
+    'uboot-envtools','kmod-fs-ext4','kmod-fs-f2fs','kmod-usb-serial-qualcomm',
+    'kmod-usb3','kmod-usb-dwc3','kmod-usb-dwc3-qcom'
 }
 pat=re.compile(r'(DEFAULT_PACKAGES\s*\+=\s*\\\n)(.*?)(?=\n\n)',re.S)
 def trim(m):
