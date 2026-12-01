@@ -32,15 +32,17 @@ else:
 PY
 fi
 
-#修复启动参数：AX5 (IPQ6018, 256MB RAM) 的内核 cmdline 必须带
-#  swiotlb=1 coherent_pool=2M
-#否则 ath11k / NSS 在早期 DMA 初始化阶段卡死——现象就是状态灯频闪、进不去系统。
-#实证：能启动的 transition_ax5.ubi 其 chosen 串为
-#  root=/dev/ubiblock0_1 swiotlb=1 coherent_pool=2M
-#而失败镜像里只有  root=/dev/ubiblock0_1 （缺这两个参数）。
-#源码 target/linux/qualcommax/dts/ipq6000-xiaomi.dtsi 里是
+#启动参数补丁：让板级 DTB 的 bootargs-append 与已知可启动 transition 一致，带
+#  swiotlb=1 coherent_pool=2M。
+#2026-12-01 第三轮（transition A/B 成功）：追加机制已真机闭环——transition 运行时
+#  /proc/cmdline = chosen/bootargs + chosen/bootargs-append，且静态 512MiB 的
+#  /memory 被 U-Boot fixup 改成真机 256MiB。本补丁的字符串已逐字进入 20261201 镜像，
+#  所以启动参数不再是失败嫌疑，这段保持不动。
+#剩下的嫌疑在无串口无法离线判定：qca-nss-dp 是否按 DT label 生成 lan1..lan3/wan、
+#  6.18+NSS 在 256MiB 上的内存 profile、DTB 缺 /memory（低概率）。
+#源码 target/linux/qualcommax/dts/ipq6000-xiaomi.dtsi 原值为：
 #  bootargs-append = " root=/dev/ubiblock0_1";
-#这里在编译前把它补成与已知可启动镜像完全一致（只补这两个参数，不加其它变量）。
+#这里只补这两个参数，不引入其它变量。
 DTS_ROOT="../target/linux/qualcommax"
 if [ -d "$DTS_ROOT" ]; then
 PYTHON=python3
@@ -76,4 +78,66 @@ else:
     print("AX5-VPN: WARNING no ubiblock0_1 bootargs line found in DTS - verify manually")
     sys.exit(0)
 PY
+fi
+
+# 首轮 mtd18 实测（2026-12-01）：链路 UP 1G 但 ARP/DHCP/HTTP 全无。
+# 因为没串口，无法证明是内核没起来还是 br-lan 挂空，所以这里不再靠猜网口名：
+# 写一个首次启动自纠正脚本，按设备树 label / dp2..dp5 节点在运行时把真实网dev
+# 名字填进 br-lan，同时把 LAN 固定成第二层路由目标地址 192.168.2.1/24。
+UCIDEF="../target/linux/qualcommax/base-files/etc/uci-defaults/zz-ax5-lan"
+if [ -d "../target/linux/qualcommax" ]; then
+mkdir -p "$(dirname "$UCIDEF")"
+cat > "$UCIDEF" <<'AX5LAN'
+#!/bin/sh
+# 名称无关的 LAN/WAN 绑定 + LAN=192.168.2.1/24。
+# 返回非 0 时 uci-defaults 不会删除本脚本，下次开机再试（避免一次探测失败就固化错配置）。
+
+lan=""
+wan=""
+for nd in /sys/class/net/*; do
+	n=${nd##*/}
+	case "$n" in
+		lo|br-*|ifb*|tun*|sit*|wg*|dummy*) continue ;;
+	esac
+	[ -e "$nd/of_node" ] || continue
+	lbl=""
+	[ -f "$nd/of_node/label" ] && lbl=$(tr -d '\0' < "$nd/of_node/label")
+	node=$(basename "$(readlink -f "$nd/of_node" 2>/dev/null)" 2>/dev/null)
+	case "$lbl/$node/$n" in
+		*wan*|*dp5*) wan=$n ;;
+		lan*|*dp2*|*dp3*|*dp4*) lan="$lan $n" ;;
+	esac
+done
+
+[ -n "$lan" ] || exit 1
+
+# 找 br-lan 对应的 device 段
+lsec=""
+for s in $(uci -q show network | sed -n 's/^network\.\([A-Za-z0-9_-]*\)=device$/\1/p'); do
+	[ "$(uci -q get network.$s.name)" = "br-lan" ] && lsec=$s
+done
+[ -n "$lsec" ] || lsec=lan
+
+while uci -q del_list network.$lsec.ports >/dev/null 2>&1; do :; done
+for p in $lan; do
+	uci add_list network.$lsec.ports="$p"
+done
+[ -n "$wan" ] && uci -q set network.wan.device="$wan"
+
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='192.168.2.1'
+uci set network.lan.netmask='255.255.255.0'
+uci -q set network.lan.delegate='0'
+
+uci -q set dhcp.lan.interface='lan'
+uci -q set dhcp.lan.start='100'
+uci -q set dhcp.lan.limit='100'
+uci -q set dhcp.lan.leasetime='12h'
+
+uci commit network
+uci -q commit dhcp
+exit 0
+AX5LAN
+chmod +x "$UCIDEF"
+echo "AX5-VPN: installed $UCIDEF (runtime netdev detection + LAN 192.168.2.1/24)"
 fi
