@@ -141,3 +141,58 @@ AX5LAN
 chmod +x "$UCIDEF"
 echo "AX5-VPN: installed $UCIDEF (runtime netdev detection + LAN 192.168.2.1/24)"
 fi
+
+# 第四段（run #7，2026-12-02）：给板级 DTB 补 /memory = 0x40000000 + 256MiB。
+# 依据（本轮已离线核实，不再是猜测）：
+#   - 上游 target/linux/qualcommax/dts/ipq6000-ax5.dts 只有 model/compatible，
+#     它 include 的 ipq6000-xiaomi.dtsi 里也没有任何 device_type="memory" 节点，
+#     所以编出来的 redmi,ax5 DTB 根本没有 /memory，只能指望 U-Boot 的
+#     fdt_fixup_memory_banks 现场新建节点（transition 是「已有节点被改值」，
+#     「没有节点时会不会新建」从未被证伪）。
+#   - 真机内存 256MiB 由用户确认，且 transition 运行时 /memory = 0x40000000+0x10000000。
+#   - CONFIG_MTD_UBI_BLOCK=y（上游 config-6.18 第 279 行）→ root=/dev/ubiblock0_1
+#     这条已经排除，不用再怀疑根设备。
+# 这是本轮唯一改动：不动 bootargs、不动网口、不动内存 profile 选项。
+# 若 U-Boot 本来就会注入，这段等价无害；若不会，就是根因。
+DTS_DIR="../target/linux/qualcommax/dts"
+if [ -d "$DTS_DIR" ]; then
+PYTHON=python3
+command -v python3 >/dev/null 2>&1 || PYTHON=python
+"$PYTHON" - "$DTS_DIR" <<'PY'
+import os, re, sys
+dts = sys.argv[1]
+target = None
+# 1) 先找真正的板级文件（含 "redmi,ax5" compatible）
+for dirpath, _, files in os.walk(dts):
+    for fn in files:
+        if not fn.endswith((".dts", ".dtsi")):
+            continue
+        p = os.path.join(dirpath, fn)
+        try:
+            t = open(p, encoding="utf-8", errors="ignore").read()
+        except Exception:
+            continue
+        if '"redmi,ax5"' in t:
+            target = p
+            break
+    if target:
+        break
+if not target:
+    print("AX5-VPN: WARNING 'redmi,ax5' compatible not found under", dts, "- skip /memory patch")
+    sys.exit(0)
+t = open(target, encoding="utf-8", errors="ignore").read()
+if re.search(r'device_type\s*=\s*"memory"', t):
+    print("AX5-VPN: %s already has a memory node; nothing to do" % os.path.basename(target))
+    sys.exit(0)
+ADD = (
+    "\n/ {\n"
+    "\tmemory@40000000 {\n"
+    '\t\tdevice_type = "memory";\n'
+    "\t\treg = <0x0 0x40000000 0x0 0x10000000>;   /* 256MiB, confirmed on real device */\n"
+    "\t};\n"
+    "};\n"
+)
+open(target, "w", encoding="utf-8").write(t.rstrip("\n") + "\n" + ADD)
+print("AX5-VPN: injected /memory 0x40000000+256MiB into", os.path.relpath(target, dts))
+PY
+fi
